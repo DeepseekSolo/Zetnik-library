@@ -1,0 +1,954 @@
+--[[
+    ====================================================
+                      Z e t n i k   L i b r a r y
+    ====================================================
+    A reusable horizontal "liquid glass" menu framework for Roblox
+    (mobile-first, Delta-compatible). This library provides the UI
+    shell only - tabs, toggles, buttons, textboxes, a draggable
+    floating button with LOCK, and an optional Menu Resizer. All
+    feature logic (combat, aim, etc.) is left to the user.
+
+    ----------------------------------------------------------
+    QUICK START
+    ----------------------------------------------------------
+    local Zetnik = loadstring(game:HttpGet("...Zetnik library.lua"))()
+    local ui = Zetnik.new({
+        Width  = 300,      -- default menu width
+        Height = 240,      -- default menu height
+        Title  = "Zetnik", -- text next to the lightning icon
+    })
+
+    -- Create tabs
+    local combatTab   = ui:CreateTab("Combat")
+    local settingsTab = ui:CreateTab("Settings")
+
+    -- Add a toggle (grey square, turns green when on)
+    local shotOn = false
+    local shotBtn
+    combatTab:Toggle("Display shot btn", false, function(on)
+        shotOn = on
+        if on then
+            shotBtn = ui:FloatingButton({
+                Text   = "SHOT",
+                Width  = 170,
+                Height = 150,
+                Lockable = true,
+                OnTap = function()
+                    -- your shoot logic here
+                end,
+            })
+        else
+            if shotBtn then shotBtn:Destroy() shotBtn = nil end
+        end
+    end)
+
+    -- Add a textbox row (e.g. "Aim offset" with two numeric fields)
+    local aimPredict, aimHeight = 1.2, 0
+    combatTab:TextBoxRow("Aim offset", {
+        { placeholder = "P", default = "1.2", numeric = true },
+        { placeholder = "H", default = "0",   numeric = true },
+    }, function(values)
+        aimPredict = tonumber(values[1]) or aimPredict
+        aimHeight  = tonumber(values[2]) or aimHeight
+    end)
+
+    -- Add a plain button
+    combatTab:Button("Reset", function() print("reset") end)
+
+    -- Optional: add the Menu Resizer to a tab (user decides if needed)
+    ui:AddMenuResizer(settingsTab)
+
+    -- Tear down everything when done
+    -- ui:Destroy()
+
+    ----------------------------------------------------------
+    API
+    ----------------------------------------------------------
+    Zetnik.new(config)                  -> UI instance
+        config.Width, config.Height, config.Title
+
+    ui:CreateTab(name)                  -> Tab
+    ui:AddMenuResizer(tab)              -> none  (optional helper)
+    ui:FloatingButton(opts)             -> Btn
+        opts.Text, opts.Width, opts.Height, opts.Lockable, opts.OnTap
+    ui:Destroy()                        -> none
+
+    Tab:Toggle(label, default, cb)      -> control  (cb(on))
+    Tab:Button(label, cb)               -> control  (cb())
+    Tab:TextBoxRow(label, fields, cb)   -> control  (cb(valuesArray))
+
+    Btn:Destroy()                       -> none
+    Btn:SetLocked(bool)                 -> none
+    Btn:SetVisible(bool)                -> none
+
+    ----------------------------------------------------------
+    INPUT
+    ----------------------------------------------------------
+    All input uses GLOBAL multi-touch hit-testing (TouchStarted /
+    InputChanged / TouchEnded via UserInputService). This bypasses
+    per-object input quirks in mobile executors such as Delta and
+    supports multiple simultaneous fingers (walk + look + tap).
+]]
+
+--//================== SERVICES ==================
+local Players          = game:GetService("Players")
+local UserInputService = game:GetService("UserInputService")
+local TweenService     = game:GetService("TweenService")
+local CoreGui          = game:GetService("CoreGui")
+local Lighting         = game:GetService("Lighting")
+
+local LocalPlayer = Players.LocalPlayer
+local PlayerGui   = LocalPlayer:WaitForChild("PlayerGui")
+
+--//================== COLOR PALETTE (greys) ==================
+local C = {
+    bg       = Color3.fromRGB(44, 44, 52),
+    bgSheen  = Color3.fromRGB(82, 82, 94),
+    bgDark   = Color3.fromRGB(34, 34, 40),
+    panel    = Color3.fromRGB(30, 30, 36),
+    content  = Color3.fromRGB(40, 40, 48),
+    accent   = Color3.fromRGB(150, 200, 255),
+    stripe   = Color3.fromRGB(120, 120, 134),
+    stroke   = Color3.fromRGB(130, 130, 145),
+    text     = Color3.fromRGB(235, 235, 242),
+    sub      = Color3.fromRGB(150, 150, 162),
+    danger   = Color3.fromRGB(220, 80, 80),
+    btnIdle  = Color3.fromRGB(55, 55, 64),
+    btnHover = Color3.fromRGB(78, 78, 90),
+    green    = Color3.fromRGB(80, 220, 120),
+    white    = Color3.fromRGB(255, 255, 255),
+    black    = Color3.fromRGB(20, 20, 24),
+}
+
+-- Lightning bolt Roblox asset id (black fill + white UIStroke outline).
+local BOLT_ASSET = "rbxassetid://6035047377"
+
+--//================== HELPERS ==================
+-- Safely enable numeric input on a TextBox across Roblox versions.
+local function setNumeric(box)
+    pcall(function() box.KeyboardType = Enum.KeyboardType.Number end)
+    pcall(function() box.Numeric = true end)
+end
+
+--//================== MODULE ==================
+local Zetnik = {}
+Zetnik.__index = Zetnik
+
+-- Create a new Zetnik menu instance.
+function Zetnik.new(config)
+    config = config or {}
+    local self = setmetatable({}, Zetnik)
+
+    self._connections = {}
+    self._cleanups    = {}
+    self._tappables   = {}  -- { gui, onTap }[]
+    self._dragHandles = {}  -- { gui, frame, onTap, canDrag }[]
+    self._tabs        = {}
+    self._currentTab  = nil
+    self._minimized   = false
+    self._MENU_W      = config.Width  or 300
+    self._MENU_H      = config.Height or 240
+    self._title       = config.Title  or "Zetnik"
+
+    -- Track / disconnect a connection (cleaned up on Destroy).
+    local function trackConn(conn)
+        self._connections[#self._connections + 1] = conn
+        return conn
+    end
+    self._trackConn = trackConn
+
+    -- Register / unregister hit-tested elements.
+    function self._addTappable(guiObj, onTap)
+        local entry = { gui = guiObj, onTap = onTap }
+        self._tappables[#self._tappables + 1] = entry
+        return entry
+    end
+    function self._removeTappable(entry)
+        for i, t in ipairs(self._tappables) do
+            if t == entry then table.remove(self._tappables, i) break end
+        end
+    end
+    function self._addDragHandle(guiObj, frame, onTap, canDrag)
+        local entry = { gui = guiObj, frame = frame, onTap = onTap, canDrag = canDrag }
+        self._dragHandles[#self._dragHandles + 1] = entry
+        return entry
+    end
+    function self._removeDragHandle(entry)
+        for i, d in ipairs(self._dragHandles) do
+            if d == entry then table.remove(self._dragHandles, i) break end
+        end
+    end
+
+    --//---------- GUI PARENT ----------
+    local function getGuiParent()
+        if type(gethui) == "function" then
+            local ok, hui = pcall(gethui)
+            if ok and hui then return hui end
+        end
+        local ok = pcall(function() _ = CoreGui.Name end)
+        if ok then return CoreGui end
+        return PlayerGui
+    end
+
+    -- Remove any previous Zetnik ScreenGui on re-execution.
+    local function destroyOld()
+        for _, parent in ipairs({ CoreGui, PlayerGui }) do
+            pcall(function()
+                local existing = parent:FindFirstChild("Zetnik")
+                if existing then existing:Destroy() end
+            end)
+        end
+        if type(gethui) == "function" then
+            pcall(function()
+                local hui = gethui()
+                local existing = hui:FindFirstChild("Zetnik")
+                if existing then existing:Destroy() end
+            end)
+        end
+    end
+    destroyOld()
+
+    --//---------- SCREENGUI ----------
+    local gui = Instance.new("ScreenGui")
+    gui.Name             = "Zetnik"
+    gui.ResetOnSpawn     = false
+    gui.ZIndexBehavior   = Enum.ZIndexBehavior.Sibling
+    gui.IgnoreGuiInset   = true
+    gui.DisplayOrder     = 999
+    gui.Parent           = getGuiParent()
+    self._gui = gui
+    self._cleanups[#self._cleanups + 1] = function() gui:Destroy() end
+
+    --//---------- BACKGROUND BLUR ----------
+    local blur = Instance.new("BlurEffect")
+    blur.Size   = 0
+    blur.Parent = Lighting
+    self._blur = blur
+    self._cleanups[#self._cleanups + 1] = function()
+        pcall(function()
+            TweenService:Create(blur, TweenInfo.new(0.25), { Size = 0 }):Play()
+            task.delay(0.3, function() blur:Destroy() end)
+        end)
+    end
+
+    --//---------- MAIN MENU (liquid glass) ----------
+    local menu = Instance.new("Frame")
+    menu.Name                  = "Menu"
+    menu.Size                  = UDim2.fromOffset(self._MENU_W, self._MENU_H)
+    menu.Position              = UDim2.new(0.5, -self._MENU_W / 2, 0.5, -self._MENU_H / 2)
+    menu.BackgroundColor3      = C.bg
+    menu.BackgroundTransparency = 0.30
+    menu.BorderSizePixel       = 0
+    menu.ClipsDescendants      = true
+    menu.Parent                = gui
+    self._menu = menu
+
+    local menuCorner = Instance.new("UICorner")
+    menuCorner.CornerRadius = UDim.new(0, 10); menuCorner.Parent = menu
+
+    local menuGrad = Instance.new("UIGradient")
+    menuGrad.Rotation = 90
+    menuGrad.Color = ColorSequence.new({
+        ColorSequenceKeypoint.new(0.00, C.bgSheen),
+        ColorSequenceKeypoint.new(0.18, C.bg),
+        ColorSequenceKeypoint.new(1.00, C.bgDark),
+    })
+    menuGrad.Parent = menu
+
+    local menuStroke = Instance.new("UIStroke")
+    menuStroke.Color        = C.stroke
+    menuStroke.Thickness    = 1.2
+    menuStroke.Transparency = 0.40
+    menuStroke.Parent = menu
+    TweenService:Create(menuStroke,
+        TweenInfo.new(1.6, Enum.EasingStyle.Sine, Enum.EasingDirection.InOut, -1, true),
+        { Transparency = 0.85 }
+    ):Play()
+
+    --//---------- HEADER (drag zone) ----------
+    local header = Instance.new("Frame")
+    header.Name                  = "Header"
+    header.Size                  = UDim2.new(1, 0, 0, 26)
+    header.BackgroundTransparency = 1
+    header.Parent                = menu
+    self._header = header
+
+    -- Title container (non-interactive; global hit-testing handles drags).
+    local title = Instance.new("TextLabel")
+    title.Name                  = "Title"
+    title.Text                  = ""
+    title.BackgroundTransparency = 1
+    title.Position              = UDim2.fromOffset(6, 0)
+    title.Size                  = UDim2.new(0, 100, 1, 0)
+    title.TextXAlignment        = Enum.TextXAlignment.Left
+    title.Parent                = header
+
+    -- Lightning bolt icon (black fill, white outline) with levitation.
+    local bolt = Instance.new("ImageLabel")
+    bolt.Name                  = "Bolt"
+    bolt.Size                  = UDim2.fromOffset(16, 16)
+    bolt.Position              = UDim2.fromOffset(0, 5)
+    bolt.BackgroundTransparency = 1
+    bolt.Image                 = BOLT_ASSET
+    bolt.ImageColor3           = C.black
+    bolt.ScaleType             = Enum.ScaleType.Fit
+    bolt.Parent                = title
+    local boltStroke = Instance.new("UIStroke")
+    boltStroke.Color        = C.white
+    boltStroke.Thickness    = 1.2
+    boltStroke.Transparency = 0
+    boltStroke.Parent = bolt
+    TweenService:Create(bolt,
+        TweenInfo.new(2.4, Enum.EasingStyle.Sine, Enum.EasingDirection.InOut, -1, true),
+        { Position = UDim2.fromOffset(0, 9) }
+    ):Play()
+
+    local titleText = Instance.new("TextLabel")
+    titleText.Name             = "TitleText"
+    titleText.Text             = self._title
+    titleText.Font             = Enum.Font.GothamBold
+    titleText.TextSize         = 14
+    titleText.TextColor3       = C.text
+    titleText.BackgroundTransparency = 1
+    titleText.Position         = UDim2.fromOffset(18, 0)
+    titleText.Size             = UDim2.new(0, 82, 1, 0)
+    titleText.TextXAlignment   = Enum.TextXAlignment.Left
+    titleText.Parent           = title
+
+    -- MINIMIZE BUTTON (-)
+    local minBtn = Instance.new("TextButton")
+    minBtn.Name                  = "Minimize"
+    minBtn.Size                  = UDim2.fromOffset(20, 20)
+    minBtn.Position              = UDim2.new(1, -48, 0.5, -10)
+    minBtn.BackgroundColor3      = C.btnIdle
+    minBtn.BackgroundTransparency = 0.20
+    minBtn.Text                  = "-"
+    minBtn.Font                  = Enum.Font.GothamBold
+    minBtn.TextSize              = 13
+    minBtn.TextColor3            = C.text
+    minBtn.AutoButtonColor       = false
+    minBtn.Parent                = header
+    Instance.new("UICorner", minBtn).CornerRadius = UDim.new(0, 5)
+
+    -- CLOSE BUTTON (X)
+    local closeBtn = Instance.new("TextButton")
+    closeBtn.Name                  = "Close"
+    closeBtn.Size                  = UDim2.fromOffset(20, 20)
+    closeBtn.Position              = UDim2.new(1, -24, 0.5, -10)
+    closeBtn.BackgroundColor3      = C.danger
+    closeBtn.BackgroundTransparency = 0.20
+    closeBtn.Text                  = "X"
+    closeBtn.Font                  = Enum.Font.GothamBold
+    closeBtn.TextSize              = 10
+    closeBtn.TextColor3            = C.text
+    closeBtn.AutoButtonColor       = false
+    closeBtn.Parent                = header
+    Instance.new("UICorner", closeBtn).CornerRadius = UDim.new(0, 5)
+
+    local headerSep = Instance.new("Frame")
+    headerSep.Size                  = UDim2.new(1, -12, 0, 1)
+    headerSep.Position              = UDim2.fromOffset(6, 26)
+    headerSep.BackgroundColor3      = C.stripe
+    headerSep.BackgroundTransparency = 0.5
+    headerSep.BorderSizePixel       = 0
+    headerSep.Parent                = menu
+
+    --//---------- BODY ----------
+    local body = Instance.new("Frame")
+    body.Name                  = "Body"
+    body.Size                  = UDim2.new(1, 0, 1, -30)
+    body.Position              = UDim2.fromOffset(0, 30)
+    body.BackgroundTransparency = 1
+    body.Parent                = menu
+
+    local tabPanel = Instance.new("Frame")
+    tabPanel.Name                  = "TabPanel"
+    tabPanel.Size                  = UDim2.new(0, 60, 1, -8)
+    tabPanel.Position              = UDim2.fromOffset(4, 4)
+    tabPanel.BackgroundColor3      = C.panel
+    tabPanel.BackgroundTransparency = 0.35
+    tabPanel.BorderSizePixel       = 0
+    tabPanel.Parent                = body
+    Instance.new("UICorner", tabPanel).CornerRadius = UDim.new(0, 7)
+
+    local tabList = Instance.new("UIListLayout")
+    tabList.Padding = UDim.new(0, 4)
+    tabList.HorizontalAlignment = Enum.HorizontalAlignment.Center
+    tabList.Parent = tabPanel
+    local tabPad = Instance.new("UIPadding", tabPanel)
+    tabPad.PaddingTop = UDim.new(0, 4)
+
+    local stripe = Instance.new("Frame")
+    stripe.Name                  = "Stripe"
+    stripe.Size                  = UDim2.new(0, 1, 1, -8)
+    stripe.Position              = UDim2.fromOffset(66, 4)
+    stripe.BackgroundColor3      = C.stripe
+    stripe.BackgroundTransparency = 0.40
+    stripe.BorderSizePixel       = 0
+    stripe.Parent                = body
+
+    local contentPanel = Instance.new("Frame")
+    contentPanel.Name                  = "Content"
+    contentPanel.Size                  = UDim2.new(1, -74, 1, -8)
+    contentPanel.Position              = UDim2.fromOffset(70, 4)
+    contentPanel.BackgroundColor3      = C.content
+    contentPanel.BackgroundTransparency = 0.50
+    contentPanel.BorderSizePixel       = 0
+    contentPanel.Parent                = body
+    Instance.new("UICorner", contentPanel).CornerRadius = UDim.new(0, 7)
+
+    --//---------- INPUT SYSTEM (global multi-touch hit-testing) ----------
+    local function contains(guiObj, pos)
+        local ap = guiObj.AbsolutePosition
+        local as = guiObj.AbsoluteSize
+        if as.X <= 0 or as.Y <= 0 then return false end
+        return pos.X >= ap.X and pos.X <= ap.X + as.X
+           and pos.Y >= ap.Y and pos.Y <= ap.Y + as.Y
+    end
+    local function findTappable(pos)
+        for _, t in ipairs(self._tappables) do
+            if t.gui.Visible and t.gui.Parent and contains(t.gui, pos) then
+                return t
+            end
+        end
+        return nil
+    end
+    local function findDragHandle(pos)
+        for _, d in ipairs(self._dragHandles) do
+            if d.gui.Visible and d.gui.Parent and contains(d.gui, pos) then
+                return d
+            end
+        end
+        return nil
+    end
+
+    local activeTouches = {}
+    local TAP_THRESHOLD = 8
+
+    trackConn(UserInputService.TouchStarted:Connect(function(input)
+        if input.UserInputType ~= Enum.UserInputType.Touch then return end
+        if activeTouches[input] then return end
+        local pos = input.Position
+        local t = findTappable(pos)
+        if t then
+            activeTouches[input] = { startPos = pos, target = t, kind = "tap", moved = false }
+            return
+        end
+        local d = findDragHandle(pos)
+        if d then
+            activeTouches[input] = {
+                startPos = pos, target = d, kind = "drag", moved = false,
+                frame = d.frame, frameStartPos = d.frame.Position, canDrag = d.canDrag,
+            }
+        end
+    end))
+    trackConn(UserInputService.InputChanged:Connect(function(input)
+        local at = activeTouches[input]
+        if not at then return end
+        if input.UserInputType ~= Enum.UserInputType.Touch then return end
+        local delta = input.Position - at.startPos
+        if delta.Magnitude > TAP_THRESHOLD then at.moved = true end
+        if at.kind == "drag" and at.moved then
+            if not at.canDrag or at.canDrag() then
+                at.frame.Position = UDim2.new(
+                    at.frameStartPos.X.Scale, at.frameStartPos.X.Offset + delta.X,
+                    at.frameStartPos.Y.Scale, at.frameStartPos.Y.Offset + delta.Y
+                )
+            end
+        end
+    end))
+    trackConn(UserInputService.TouchEnded:Connect(function(input)
+        local at = activeTouches[input]
+        if not at then return end
+        activeTouches[input] = nil
+        if not at.moved and at.target.onTap then
+            task.spawn(at.target.onTap)
+        end
+    end))
+
+    --//---------- MINI BUTTON (minimized state) ----------
+    local miniBtn = Instance.new("TextButton")
+    miniBtn.Name                  = "MiniBtn"
+    miniBtn.Size                  = UDim2.fromOffset(0, 0)
+    miniBtn.Position              = UDim2.new(0, 20, 0.5, -25)
+    miniBtn.BackgroundColor3      = C.bg
+    miniBtn.BackgroundTransparency = 0.30
+    miniBtn.Text                  = ""
+    miniBtn.AutoButtonColor       = false
+    miniBtn.Visible               = false
+    miniBtn.BorderSizePixel       = 0
+    miniBtn.Parent                = gui
+    self._miniBtn = miniBtn
+    Instance.new("UICorner", miniBtn).CornerRadius = UDim.new(0, 10)
+
+    local miniBolt = Instance.new("ImageLabel")
+    miniBolt.Name                  = "MiniBolt"
+    miniBolt.Size                  = UDim2.fromOffset(22, 22)
+    miniBolt.Position              = UDim2.new(0.5, -11, 0.5, -11)
+    miniBolt.BackgroundTransparency = 1
+    miniBolt.Image                 = BOLT_ASSET
+    miniBolt.ImageColor3           = C.black
+    miniBolt.ScaleType             = Enum.ScaleType.Fit
+    miniBolt.Parent                = miniBtn
+    local miniBoltStroke = Instance.new("UIStroke")
+    miniBoltStroke.Color        = C.white
+    miniBoltStroke.Thickness    = 1.2
+    miniBoltStroke.Parent = miniBolt
+    TweenService:Create(miniBolt,
+        TweenInfo.new(2.4, Enum.EasingStyle.Sine, Enum.EasingDirection.InOut, -1, true),
+        { Position = UDim2.new(0.5, -11, 0.5, -7) }
+    ):Play()
+
+    local miniStroke = Instance.new("UIStroke")
+    miniStroke.Color        = C.stroke
+    miniStroke.Thickness    = 1.2
+    miniStroke.Transparency = 0.40
+    miniStroke.Parent = miniBtn
+    TweenService:Create(miniStroke,
+        TweenInfo.new(1.6, Enum.EasingStyle.Sine, Enum.EasingDirection.InOut, -1, true),
+        { Transparency = 0.85 }
+    ):Play()
+
+    --//---------- MINIMIZE / MAXIMIZE ----------
+    function self._minimize()
+        if self._minimized then return end
+        self._minimized = true
+        TweenService:Create(menu, TweenInfo.new(0.28, Enum.EasingStyle.Quad, Enum.EasingDirection.In), {
+            Size = UDim2.fromOffset(0, 0), BackgroundTransparency = 1,
+        }):Play()
+        TweenService:Create(blur, TweenInfo.new(0.28), { Size = 0 }):Play()
+        task.delay(0.18, function()
+            miniBtn.Visible = true
+            TweenService:Create(miniBtn, TweenInfo.new(0.32, Enum.EasingStyle.Back, Enum.EasingDirection.Out), {
+                Size = UDim2.fromOffset(50, 50),
+            }):Play()
+        end)
+    end
+    function self._maximize()
+        if not self._minimized then return end
+        self._minimized = false
+        TweenService:Create(miniBtn, TweenInfo.new(0.22, Enum.EasingStyle.Quad, Enum.EasingDirection.In), {
+            Size = UDim2.fromOffset(0, 0),
+        }):Play()
+        task.delay(0.22, function() miniBtn.Visible = false end)
+        TweenService:Create(menu, TweenInfo.new(0.34, Enum.EasingStyle.Back, Enum.EasingDirection.Out), {
+            Size = UDim2.fromOffset(self._MENU_W, self._MENU_H),
+            BackgroundTransparency = 0.30,
+        }):Play()
+        TweenService:Create(blur, TweenInfo.new(0.3), { Size = 16 }):Play()
+    end
+
+    -- Register header drag, mini button drag+tap, min/close taps.
+    self._addDragHandle(header, menu)
+    self._addDragHandle(miniBtn, miniBtn, self._maximize)
+    self._addTappable(minBtn, self._minimize)
+    self._addTappable(closeBtn, function() self:Destroy() end)
+
+    --//---------- OPENING ANIMATION ----------
+    menu.Size = UDim2.fromOffset(0, 0)
+    menu.BackgroundTransparency = 1
+    TweenService:Create(menu, TweenInfo.new(0.4, Enum.EasingStyle.Back, Enum.EasingDirection.Out), {
+        Size = UDim2.fromOffset(self._MENU_W, self._MENU_H),
+        BackgroundTransparency = 0.30,
+    }):Play()
+    TweenService:Create(blur, TweenInfo.new(0.4), { Size = 16 }):Play()
+
+    -- Store shared layout parts for CreateTab.
+    self._tabPanel     = tabPanel
+    self._contentPanel = contentPanel
+
+    print("[Zetnik] Library loaded. Input: global multi-touch hit-testing.")
+    return self
+end
+
+--//================== TAB CREATION ==================
+function Zetnik:CreateTab(name)
+    local btn = Instance.new("TextButton")
+    btn.Name                  = name .. "Tab"
+    btn.Size                  = UDim2.new(1, -6, 0, 28)
+    btn.BackgroundColor3      = C.btnIdle
+    btn.BackgroundTransparency = 0.30
+    btn.Text                  = name
+    btn.Font                  = Enum.Font.GothamSemibold
+    btn.TextSize              = 11
+    btn.TextColor3            = C.sub
+    btn.AutoButtonColor       = false
+    btn.Parent                = self._tabPanel
+    Instance.new("UICorner", btn).CornerRadius = UDim.new(0, 5)
+
+    local page = Instance.new("Frame")
+    page.Name                  = name .. "Page"
+    page.Size                  = UDim2.new(1, 0, 1, 0)
+    page.BackgroundTransparency = 1
+    page.Visible               = false
+    page.Parent                = self._contentPanel
+
+    local layout = Instance.new("UIListLayout")
+    layout.Padding = UDim.new(0, 6)
+    layout.SortOrder = Enum.SortOrder.LayoutOrder
+    layout.Parent = page
+    local pad = Instance.new("UIPadding", page)
+    pad.PaddingTop = UDim.new(0, 6)
+    pad.PaddingLeft = UDim.new(0, 6)
+    pad.PaddingRight = UDim.new(0, 6)
+
+    local tab = { name = name, button = btn, page = page, active = false }
+    local ui = self  -- capture the Zetnik instance for tab methods below
+
+    function tab.activate()
+        if self._currentTab == tab then return end
+        if self._currentTab then
+            self._currentTab.active = false
+            TweenService:Create(self._currentTab.button, TweenInfo.new(0.2), {
+                BackgroundColor3 = C.btnIdle, TextColor3 = C.sub,
+            }):Play()
+            self._currentTab.page.Visible = false
+        end
+        self._currentTab = tab
+        tab.active = true
+        TweenService:Create(btn, TweenInfo.new(0.22, Enum.EasingStyle.Quad), {
+            BackgroundColor3 = C.accent, TextColor3 = C.text,
+        }):Play()
+        page.Visible = true
+    end
+
+    self._addTappable(btn, function() tab.activate() end)
+    self._tabs[#self._tabs + 1] = tab
+
+    -- Activate the first created tab by default.
+    if not self._currentTab then tab.activate() end
+
+    --//-------- Tab control methods --------
+
+    -- Toggle: grey square that turns green when on.
+    function tab:Toggle(label, default, callback)
+        local row = Instance.new("Frame")
+        row.Size = UDim2.new(1, 0, 0, 24)
+        row.BackgroundTransparency = 1
+        row.LayoutOrder = #page:GetChildren()
+        row.Parent = page
+
+        local lbl = Instance.new("TextLabel")
+        lbl.Text = label
+        lbl.Font = Enum.Font.GothamSemibold
+        lbl.TextSize = 11
+        lbl.TextColor3 = C.text
+        lbl.BackgroundTransparency = 1
+        lbl.Size = UDim2.new(1, -30, 1, 0)
+        lbl.TextXAlignment = Enum.TextXAlignment.Left
+        lbl.Parent = row
+
+        local sq = Instance.new("TextButton")
+        sq.Size = UDim2.fromOffset(18, 18)
+        sq.Position = UDim2.new(1, -22, 0.5, -9)
+        sq.BackgroundColor3 = C.btnIdle
+        sq.BackgroundTransparency = 0.15
+        sq.Text = ""
+        sq.AutoButtonColor = false
+        sq.Parent = row
+        Instance.new("UICorner", sq).CornerRadius = UDim.new(0, 4)
+
+        local state = default == true
+        local function apply()
+            TweenService:Create(sq, TweenInfo.new(0.2), {
+                BackgroundColor3 = state and C.green or C.btnIdle,
+            }):Play()
+            if callback then task.spawn(callback, state) end
+        end
+        apply()
+        ui._addTappable(sq, function() state = not state apply() end)
+
+        return {
+            set = function(v) state = v == true apply() end,
+            get = function() return state end,
+        }
+    end
+
+    -- Button: plain action button.
+    function tab:Button(label, callback)
+        local btn2 = Instance.new("TextButton")
+        btn2.Size = UDim2.new(1, 0, 0, 28)
+        btn2.BackgroundColor3 = C.btnIdle
+        btn2.BackgroundTransparency = 0.20
+        btn2.Text = label
+        btn2.Font = Enum.Font.GothamSemibold
+        btn2.TextSize = 11
+        btn2.TextColor3 = C.text
+        btn2.AutoButtonColor = false
+        btn2.LayoutOrder = #page:GetChildren()
+        btn2.Parent = page
+        Instance.new("UICorner", btn2).CornerRadius = UDim.new(0, 5)
+        ui._addTappable(btn2, function() if callback then task.spawn(callback) end end)
+        return { fire = function() if callback then task.spawn(callback) end end }
+    end
+
+    -- TextBoxRow: label + one or more numeric/text input fields.
+    -- fields: { {placeholder=, default=, numeric=}, ... }
+    -- callback(values): values is an array of current text strings.
+    function tab:TextBoxRow(label, fields, callback)
+        local row = Instance.new("Frame")
+        row.Size = UDim2.new(1, 0, 0, 24)
+        row.BackgroundTransparency = 1
+        row.LayoutOrder = #page:GetChildren()
+        row.Parent = page
+
+        local lbl = Instance.new("TextLabel")
+        lbl.Text = label
+        lbl.Font = Enum.Font.GothamSemibold
+        lbl.TextSize = 11
+        lbl.TextColor3 = C.text
+        lbl.BackgroundTransparency = 1
+        lbl.Size = UDim2.new(0, 60, 1, 0)
+        lbl.TextXAlignment = Enum.TextXAlignment.Left
+        lbl.Parent = row
+
+        local boxes = {}
+        local xOff = 62
+        for i, f in ipairs(fields) do
+            local box = Instance.new("TextBox")
+            box.Size = UDim2.fromOffset(40, 24)
+            box.Position = UDim2.fromOffset(xOff, 0)
+            box.BackgroundColor3 = C.btnIdle
+            box.BackgroundTransparency = 0.20
+            box.Text = tostring(f.default or "")
+            box.PlaceholderText = f.placeholder or ""
+            box.Font = Enum.Font.Gotham
+            box.TextSize = 12
+            box.TextColor3 = C.text
+            box.ClearTextOnFocus = false
+            if f.numeric then setNumeric(box) end
+            box.TextXAlignment = Enum.TextXAlignment.Center
+            box.Parent = row
+            Instance.new("UICorner", box).CornerRadius = UDim.new(0, 5)
+            boxes[i] = box
+            xOff = xOff + 46
+            ui._trackConn(box.FocusLost:Connect(function()
+                if callback then
+                    local vals = {}
+                    for _, b in ipairs(boxes) do vals[#vals + 1] = b.Text end
+                    task.spawn(callback, vals)
+                end
+            end))
+        end
+
+        return {
+            get = function()
+                local vals = {}
+                for _, b in ipairs(boxes) do vals[#vals + 1] = b.Text end
+                return vals
+            end,
+            set = function(vals)
+                for i, b in ipairs(boxes) do
+                    if vals[i] ~= nil then b.Text = tostring(vals[i]) end
+                end
+            end,
+        }
+    end
+
+    return tab
+end
+
+--//================== OPTIONAL: MENU RESIZER ==================
+-- Adds a "Menu Resizer" row (W x H numeric inputs) to the given tab.
+-- The user decides whether to call this (e.g. on a Settings tab).
+function Zetnik:AddMenuResizer(tab)
+    local label = Instance.new("TextLabel")
+    label.Text = "Menu Resizer"
+    label.Font = Enum.Font.GothamSemibold
+    label.TextSize = 12
+    label.TextColor3 = C.text
+    label.BackgroundTransparency = 1
+    label.Size = UDim2.new(1, 0, 0, 18)
+    label.TextXAlignment = Enum.TextXAlignment.Left
+    label.LayoutOrder = 1
+    label.Parent = tab.page
+
+    local row = Instance.new("Frame")
+    row.Size = UDim2.new(1, 0, 0, 28)
+    row.BackgroundTransparency = 1
+    row.LayoutOrder = 2
+    row.Parent = tab.page
+
+    local wInput = Instance.new("TextBox")
+    wInput.Size = UDim2.fromOffset(56, 28)
+    wInput.Position = UDim2.fromOffset(0, 0)
+    wInput.BackgroundColor3 = C.btnIdle
+    wInput.BackgroundTransparency = 0.20
+    wInput.Text = tostring(self._MENU_W)
+    wInput.PlaceholderText = "W"
+    wInput.Font = Enum.Font.Gotham
+    wInput.TextSize = 13
+    wInput.TextColor3 = C.text
+    wInput.ClearTextOnFocus = false
+    setNumeric(wInput)
+    wInput.TextXAlignment = Enum.TextXAlignment.Center
+    wInput.Parent = row
+    Instance.new("UICorner", wInput).CornerRadius = UDim.new(0, 6)
+
+    local sep = Instance.new("TextLabel")
+    sep.Text = "x"
+    sep.Font = Enum.Font.GothamBold
+    sep.TextSize = 13
+    sep.TextColor3 = C.sub
+    sep.BackgroundTransparency = 1
+    sep.Size = UDim2.new(0, 16, 1, 0)
+    sep.Position = UDim2.fromOffset(60, 0)
+    sep.Parent = row
+
+    local hInput = Instance.new("TextBox")
+    hInput.Size = UDim2.fromOffset(56, 28)
+    hInput.Position = UDim2.fromOffset(80, 0)
+    hInput.BackgroundColor3 = C.btnIdle
+    hInput.BackgroundTransparency = 0.20
+    hInput.Text = tostring(self._MENU_H)
+    hInput.PlaceholderText = "H"
+    hInput.Font = Enum.Font.Gotham
+    hInput.TextSize = 13
+    hInput.TextColor3 = C.text
+    hInput.ClearTextOnFocus = false
+    setNumeric(hInput)
+    hInput.TextXAlignment = Enum.TextXAlignment.Center
+    hInput.Parent = row
+    Instance.new("UICorner", hInput).CornerRadius = UDim.new(0, 6)
+
+    local function applySize()
+        local w = tonumber(wInput.Text)
+        local h = tonumber(hInput.Text)
+        if not w then w = self._MENU_W else w = math.clamp(w, 200, 600) end
+        if not h then h = self._MENU_H else h = math.clamp(h, 150, 500) end
+        wInput.Text = tostring(w)
+        hInput.Text = tostring(h)
+        self._MENU_W = w
+        self._MENU_H = h
+        if not self._minimized then
+            TweenService:Create(self._menu, TweenInfo.new(0.3, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {
+                Size = UDim2.fromOffset(w, h),
+            }):Play()
+        end
+    end
+
+    self._trackConn(wInput.FocusLost:Connect(applySize))
+    self._trackConn(hInput.FocusLost:Connect(applySize))
+end
+
+--//================== FLOATING BUTTON (with optional LOCK) ==================
+-- Creates a draggable floating button. When Lockable is true, a LOCK /
+-- UNLOCK label appears above the button; tapping it toggles whether the
+-- button can be dragged. A tap (no movement) on the button fires OnTap.
+function Zetnik:FloatingButton(opts)
+    opts = opts or {}
+    local text     = opts.Text or "BTN"
+    local width    = opts.Width or 120
+    local height   = opts.Height or 80
+    local lockable = opts.Lockable == true
+    local onTap    = opts.OnTap
+
+    local containerH = lockable and (height + 22) or height
+    local container = Instance.new("Frame")
+    container.Name             = "FloatingButton"
+    container.Size             = UDim2.fromOffset(width, containerH)
+    container.Position         = UDim2.new(0, 60, 0.5, -containerH / 2)
+    container.BackgroundTransparency = 1
+    container.Visible          = true
+    container.Parent           = self._gui
+
+    local btnY = 0
+    local lockLabel
+    local lockEntry
+    local locked = false
+    local ui = self  -- capture the Zetnik instance for the closure below
+
+    if lockable then
+        lockLabel = Instance.new("TextButton")
+        lockLabel.Name             = "LockLabel"
+        lockLabel.Size             = UDim2.new(1, 0, 0, 20)
+        lockLabel.Position         = UDim2.fromOffset(0, 0)
+        lockLabel.BackgroundColor3 = C.btnIdle
+        lockLabel.BackgroundTransparency = 0.20
+        lockLabel.Text             = "LOCK"
+        lockLabel.Font             = Enum.Font.GothamBold
+        lockLabel.TextSize         = 11
+        lockLabel.TextColor3       = C.sub
+        lockLabel.AutoButtonColor  = false
+        lockLabel.Parent           = container
+        Instance.new("UICorner", lockLabel).CornerRadius = UDim.new(0, 6)
+        btnY = 22
+        lockEntry = self._addTappable(lockLabel, function()
+            locked = not locked
+            if locked then
+                lockLabel.Text = "UNLOCK"
+                lockLabel.TextColor3 = C.accent
+            else
+                lockLabel.Text = "LOCK"
+                lockLabel.TextColor3 = C.sub
+            end
+        end)
+    end
+
+    local btn = Instance.new("TextButton")
+    btn.Name             = "MainBtn"
+    btn.Size             = UDim2.new(1, 0, 0, height)
+    btn.Position         = UDim2.fromOffset(0, btnY)
+    btn.BackgroundColor3 = C.danger
+    btn.BackgroundTransparency = 0.15
+    btn.Text             = text
+    btn.Font             = Enum.Font.GothamBold
+    btn.TextSize         = 22
+    btn.TextColor3       = C.text
+    btn.AutoButtonColor  = false
+    btn.Parent           = container
+    Instance.new("UICorner", btn).CornerRadius = UDim.new(0, 10)
+
+    -- Appear animation
+    container.Size = UDim2.fromOffset(0, 0)
+    TweenService:Create(container, TweenInfo.new(0.3, Enum.EasingStyle.Back, Enum.EasingDirection.Out), {
+        Size = UDim2.fromOffset(width, containerH),
+    }):Play()
+
+    local dragEntry = ui._addDragHandle(btn, container, onTap, function() return not locked end)
+
+    local obj = {}
+    function obj:Destroy()
+        if lockEntry then ui._removeTappable(lockEntry) end
+        ui._removeDragHandle(dragEntry)
+        TweenService:Create(container, TweenInfo.new(0.2, Enum.EasingStyle.Quad, Enum.EasingDirection.In), {
+            Size = UDim2.fromOffset(0, 0),
+        }):Play()
+        task.delay(0.22, function() container:Destroy() end)
+    end
+    function obj:SetLocked(v)
+        if not lockable then return end
+        locked = v == true
+        if locked then
+            lockLabel.Text = "UNLOCK"
+            lockLabel.TextColor3 = C.accent
+        else
+            lockLabel.Text = "LOCK"
+            lockLabel.TextColor3 = C.sub
+        end
+    end
+    function obj:SetVisible(v)
+        container.Visible = v == true
+    end
+    return obj
+end
+
+--//================== DESTROY ==================
+-- Tear down the entire menu: animate out, disconnect all events,
+-- destroy GUI and blur.
+function Zetnik:Destroy()
+    pcall(function()
+        TweenService:Create(self._menu, TweenInfo.new(0.18), {
+            BackgroundTransparency = 1, Size = UDim2.fromOffset(0, 0),
+        }):Play()
+        TweenService:Create(self._blur, TweenInfo.new(0.2), { Size = 0 }):Play()
+    end)
+    task.delay(0.22, function()
+        for _, c in ipairs(self._connections) do pcall(function() c:Disconnect() end) end
+        self._connections = {}
+        for i = #self._cleanups, 1, -1 do pcall(self._cleanups[i]) end
+        self._cleanups = {}
+    end)
+end
+
+return Zetnik
